@@ -6,3 +6,6 @@
 !/templates/**
 !/Cargo.toml
 !/Cargo.lock
+
+# Optional offline dependencies; credentials remain outside the allowlist.
+!/vendor/**

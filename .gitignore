@@ -4,3 +4,9 @@
 /cache/
 .env
 /.idea
+
+# Local deployment inputs and generated test/build data
+/.secrets/
+/deploy/oss/.secrets/
+/vendor/
+/test-results/

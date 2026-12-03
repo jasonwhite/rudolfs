@@ -157,7 +157,17 @@ impl Backend {
                 .endpoint_url(endpoint)
                 .region(Region::new(name));
 
-            force_path_style = true;
+            force_path_style = std::env::var("RUDOLFS_S3_FORCE_PATH_STYLE")
+                .ok()
+                .map(|value| value.parse::<bool>())
+                .transpose()
+                .map_err(|_| {
+                    InitError::Other(
+                        "RUDOLFS_S3_FORCE_PATH_STYLE must be true or false"
+                            .into(),
+                    )
+                })?
+                .unwrap_or(true);
         }
 
         // The default credential chain includes:
@@ -194,6 +204,25 @@ impl Backend {
     }
 }
 
+// Some S3-compatible providers deny HeadBucket while allowing object access.
+// A successful, prefix-scoped listing still verifies credentials and existence.
+async fn verify_bucket_access(
+    client: &Client,
+    bucket: &str,
+    prefix: &str,
+) -> Result<(), InitError> {
+    match client.head_bucket().bucket(bucket).send().await {
+        Ok(_) => Ok(()),
+        Err(err) if err.raw_response().map(|response| response.status().as_u16()) == Some(403) => {
+            client.list_objects_v2().bucket(bucket).prefix(format!("{prefix}/"))
+                .max_keys(1).send().await
+                .map(|_| ())
+                .map_err(|err| InitError::Other(format!("HeadBucket denied; prefix-scoped ListObjects also failed: {err}")))
+        }
+        Err(err) => Err(InitError::from(err)),
+    }
+}
+
 impl Backend {
     pub async fn with_client(
         client: Client,
@@ -211,12 +240,8 @@ impl Backend {
             // Note that we don't retry certain failures, like credential or
             // missing bucket errors. These are unlikely to be transient
             // errors.
-            client
-                .head_bucket()
-                .bucket(&bucket)
-                .send()
+            verify_bucket_access(&client, &bucket, &prefix)
                 .await
-                .map_err(InitError::from)
                 .map_err(InitError::into_backoff)
         })
         .await
@@ -256,7 +281,6 @@ impl Storage for Backend {
             .get_object()
             .bucket(&self.bucket)
             .key(self.key_to_path(key))
-            .response_content_type("application/octet-stream")
             .send()
             .await;
 
@@ -442,5 +466,136 @@ impl Storage for Backend {
             .ok()?;
 
         Some(presigned_request.uri().to_string())
+    }
+}
+
+#[cfg(test)]
+mod oss_startup_tests {
+    use super::*;
+    use hyper::service::{make_service_fn, service_fn};
+    use hyper::{Body, Method, Response};
+    use std::convert::Infallible;
+    use std::sync::{Arc, Mutex};
+
+    async fn probe(
+        head_status: u16,
+        list_status: u16,
+        download: bool,
+    ) -> (bool, Vec<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let recorded = seen.clone();
+        let make = make_service_fn(move |_| {
+            let recorded = recorded.clone();
+            async move {
+                Ok::<_, Infallible>(service_fn(
+                    move |req: hyper::Request<Body>| {
+                        let recorded = recorded.clone();
+                        async move {
+                            recorded.lock().unwrap().push(format!(
+                                "{} {}",
+                                req.method(),
+                                req.uri()
+                            ));
+                            let head = req.method() == Method::HEAD;
+                            let status =
+                                if head { head_status } else { list_status };
+                            let body = if head {
+                                ""
+                            } else if status == 200 {
+                                "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\"><Name>test-bucket</Name><Prefix>test-prefix/</Prefix><KeyCount>0</KeyCount><MaxKeys>1</MaxKeys><IsTruncated>false</IsTruncated></ListBucketResult>"
+                            } else {
+                                "<Error><Code>AccessDenied</Code><Message>Denied</Message></Error>"
+                            };
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(status)
+                                    .header("Content-Type", "application/xml")
+                                    .body(Body::from(body))
+                                    .unwrap(),
+                            )
+                        }
+                    },
+                ))
+            }
+        });
+        let task = tokio::spawn(
+            hyper::Server::from_tcp(listener).unwrap().serve(make),
+        );
+        let config = aws_sdk_s3::config::Builder::new()
+            .behavior_version(BehaviorVersion::latest())
+            .region(Region::new("us-east-1"))
+            .credentials_provider(aws_sdk_s3::config::Credentials::new(
+                "disposable",
+                "disposable",
+                None,
+                None,
+                "unit-test",
+            ))
+            .endpoint_url(format!("http://{addr}"))
+            .force_path_style(true)
+            .retry_config(
+                aws_sdk_s3::config::retry::RetryConfig::standard()
+                    .with_max_attempts(1),
+            )
+            .build();
+        let client = Client::from_conf(config);
+        let ok = verify_bucket_access(&client, "test-bucket", "test-prefix")
+            .await
+            .is_ok();
+        if download {
+            let backend = Backend {
+                client,
+                bucket: "test-bucket".into(),
+                prefix: "test-prefix".into(),
+                cdn: None,
+            };
+            let key = StorageKey::new(
+                super::super::Namespace::new("org".into(), "project".into()),
+                Default::default(),
+            );
+            assert!(backend.get(&key).await.unwrap().is_some());
+        }
+        task.abort();
+        let requests = seen.lock().unwrap().clone();
+        (ok, requests)
+    }
+
+    #[tokio::test]
+    async fn allowed_head_does_not_list_objects() {
+        let (ok, requests) = probe(200, 403, false).await;
+        assert!(ok);
+        assert_eq!(requests.len(), 1);
+        assert!(requests[0].starts_with("HEAD "));
+    }
+
+    #[tokio::test]
+    async fn denied_head_accepts_scoped_listing() {
+        let (ok, requests) = probe(403, 200, false).await;
+        assert!(ok);
+        assert_eq!(requests.len(), 2);
+        assert!(requests[1].starts_with("GET "));
+        assert!(requests[1].contains("max-keys=1"));
+        assert!(requests[1].contains("prefix=test-prefix"));
+    }
+
+    #[tokio::test]
+    async fn denied_head_and_listing_reject_credentials() {
+        let (ok, requests) = probe(403, 403, false).await;
+        assert!(!ok);
+        assert_eq!(requests.len(), 2);
+    }
+    #[tokio::test]
+    async fn download_avoids_unsupported_response_header_override() {
+        let (ok, requests) = probe(200, 200, true).await;
+        assert!(ok);
+        assert_eq!(requests.len(), 2);
+        assert!(
+            requests[1]
+                .starts_with("GET /test-bucket/test-prefix/org/project/")
+        );
+        assert!(!requests[1].contains("response-content-type"));
     }
 }
