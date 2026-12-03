@@ -201,3 +201,7 @@ git config --global lfs.storage ~/.cache/lfs
 This was developed at [Environmental Systems Research
 Institute](http://www.esri.com/) (Esri) who have graciously allowed me to retain
 the copyright and publish it as open source software.
+
+## Alibaba Cloud OSS deployment
+
+See [the OSS deployment guide](deploy/oss/README.md) for the maintained Docker Compose example and compatibility notes. Company development and pull requests target `evolvent-ai/rudolfs:master`.

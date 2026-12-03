@@ -1,0 +1,49 @@
+name: rudolfs-oss
+services:
+  lfs:
+    image: ${RUDOLFS_IMAGE:-rudolfs-oss:local}
+    build:
+      context: ../..
+      dockerfile: deploy/oss/Dockerfile
+      args:
+        BUILD_IMAGE: ${BUILD_IMAGE:-rust:1.95.0-slim-bookworm}
+        RUNTIME_IMAGE: ${RUNTIME_IMAGE:-debian:bookworm-slim}
+    init: true
+    restart: unless-stopped
+    ports:
+      - '127.0.0.1:${LFS_PORT:-18087}:8080'
+    environment:
+      AWS_SHARED_CREDENTIALS_FILE: /run/secrets/oss_credentials
+      AWS_PROFILE: default
+      AWS_REGION: ${OSS_REGION:-us-east-1}
+      AWS_DEFAULT_REGION: ${OSS_REGION:-us-east-1}
+      AWS_S3_ENDPOINT: ${OSS_ENDPOINT:-https://s3.oss-us-east-1.aliyuncs.com}
+      AWS_EC2_METADATA_DISABLED: 'true'
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      RUDOLFS_S3_FORCE_PATH_STYLE: 'false'
+    secrets:
+      - oss_credentials
+    command: ['--host', '0.0.0.0:8080', '--cache-dir', '/data', '--max-cache-size', '${LFS_CACHE_SIZE:-128 MiB}', 's3', '--bucket', '${OSS_BUCKET:?Set OSS_BUCKET in deploy/oss/.env}', '--prefix', '${OSS_PREFIX:-lfs}']
+    volumes:
+      - cache:/data
+    read_only: true
+    tmpfs:
+      - /tmp:size=16m,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    cpus: 2
+    mem_limit: 1g
+    pids_limit: 128
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: '3'
+secrets:
+  oss_credentials:
+    file: ${OSS_CREDENTIALS_FILE:-./.secrets/aws-credentials}
+volumes:
+  cache:
